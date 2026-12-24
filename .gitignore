@@ -1,0 +1,20 @@
+node_modules/
+dist/
+dist-*/
+*.log
+.firebase/
+.DS_Store
+
+# 金鑰與環境設定：一律不進版本庫
+.env
+.env.*
+!.env.example
+*service-account*.json
+*firebase-adminsdk*.json
+*.pem
+*.key
+
+# 測試輸出
+test-results/
+playwright-report/
+coverage/

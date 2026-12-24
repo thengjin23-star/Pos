@@ -1,0 +1,168 @@
+rules_version = '2';
+
+// C3 POS 權限規則
+//
+// 原則：
+// - 沒有列出來的集合一律拒絕。
+// - 任何集合都不能刪除，只能停用或作廢。
+// - 權限看登入帳號的角色（users/{uid}.role），和員工 PIN 無關。
+// - 訂單、結帳等集合的寫入規則在第 2 階段加入，現在一律拒絕寫入。
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- 身分 ----------
+    function account() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function hasRole(roles) {
+      return request.auth != null && account().active == true && account().role in roles;
+    }
+    function isOwner()  { return hasRole(['owner']); }
+    function isStaff()  { return hasRole(['owner', 'staff']); }
+    function isMember() { return hasRole(['owner', 'staff', 'kitchen']); }
+
+    // ---------- 共用檢查 ----------
+    function data() { return request.resource.data; }
+
+    function validName(value) {
+      return value is string && value.size() >= 1 && value.size() <= 30;
+    }
+    // 每次寫入都要記錄是誰、什麼時候改的
+    function stamped() {
+      return data().updatedBy == request.auth.uid && data().updatedAt == request.time;
+    }
+    function changedOnly(keys) {
+      return data().diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    function validListEntry() {
+      return validName(data().name)
+        && data().sort is int
+        && data().active is bool
+        && data().isSample is bool
+        && stamped();
+    }
+
+    // ---------- 登入帳號 ----------
+    function validUser() {
+      return data().keys().hasOnly(['name', 'loginName', 'role', 'active', 'updatedAt', 'updatedBy'])
+        && validName(data().name)
+        && data().loginName is string && data().loginName.size() <= 100
+        && data().role in ['owner', 'staff', 'kitchen']
+        && data().active is bool
+        && stamped();
+    }
+    match /users/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow read: if isOwner();
+      allow create: if isOwner() && validUser();
+      // 店主不能改自己的角色或停用自己，避免把自己鎖在外面
+      allow update: if isOwner() && validUser()
+        && (uid != request.auth.uid || changedOnly(['name', 'updatedAt', 'updatedBy']));
+    }
+
+    // ---------- 店家設定 ----------
+    match /settings/store {
+      allow get: if isMember();
+      allow create, update: if isOwner()
+        && data().keys().hasOnly(['storeName', 'dayCutoffMinutes', 'skipTables', 'updatedAt', 'updatedBy'])
+        && validName(data().storeName)
+        && data().dayCutoffMinutes is int
+        && data().dayCutoffMinutes >= 0 && data().dayCutoffMinutes <= 720
+        && data().skipTables is bool
+        && stamped();
+    }
+
+    // ---------- 員工名單（PIN 只供記錄操作人） ----------
+    match /staff/{id} {
+      allow read: if isStaff();
+      allow create, update: if isOwner()
+        && data().keys().hasOnly(['name', 'pinSalt', 'pinHash', 'active', 'sort', 'updatedAt', 'updatedBy'])
+        && validName(data().name)
+        && data().pinSalt is string && data().pinSalt.size() == 32
+        && data().pinHash is string && data().pinHash.size() == 64
+        && data().active is bool
+        && data().sort is int
+        && stamped();
+    }
+
+    // ---------- 裝置代號：文件 ID 就是代號，用過的不能再被別台拿走 ----------
+    match /devices/{code} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && code.matches('^[A-HJ-NP-Z]{1,2}$')
+        && data().keys().hasOnly(['name', 'purpose', 'createdBy', 'updatedAt', 'updatedBy'])
+        && validName(data().name)
+        && data().purpose in ['pos', 'takeover']
+        && data().createdBy == request.auth.uid
+        && stamped();
+      allow update: if isOwner()
+        && validName(data().name)
+        && changedOnly(['name', 'updatedAt', 'updatedBy'])
+        && stamped();
+    }
+
+    // ---------- 桌位 ----------
+    match /areas/{id} {
+      allow read: if isMember();
+      allow create, update: if isOwner()
+        && data().keys().hasOnly(['name', 'sort', 'active', 'isSample', 'updatedAt', 'updatedBy'])
+        && validListEntry();
+    }
+    match /tables/{id} {
+      allow read: if isMember();
+      allow create, update: if isOwner()
+        && data().keys().hasOnly(['name', 'areaId', 'sort', 'active', 'isSample', 'updatedAt', 'updatedBy'])
+        && (data().areaId == null || data().areaId is string)
+        && validListEntry();
+    }
+
+    // ---------- 菜單 ----------
+    match /categories/{id} {
+      allow read: if isMember();
+      allow create, update: if isOwner()
+        && data().keys().hasOnly(['name', 'sort', 'active', 'isSample', 'updatedAt', 'updatedBy'])
+        && validListEntry();
+    }
+
+    match /menuItems/{id} {
+      allow read: if isMember();
+      allow create, update: if isOwner()
+        && data().keys().hasOnly(['name', 'price', 'categoryId', 'station', 'optionGroupIds',
+             'soldOut', 'sort', 'active', 'isSample', 'updatedAt', 'updatedBy'])
+        && data().price is int && data().price >= 0 && data().price <= 100000
+        && data().categoryId is string && data().categoryId.size() > 0
+        && data().station in ['bar', 'floor2']
+        && data().optionGroupIds is list && data().optionGroupIds.size() <= 20
+        && data().soldOut is bool
+        && validListEntry();
+      // 員工只能標售完，其他欄位都不能動
+      allow update: if isStaff()
+        && changedOnly(['soldOut', 'updatedAt', 'updatedBy'])
+        && data().soldOut is bool
+        && stamped();
+    }
+
+    match /optionGroups/{id} {
+      allow read: if isMember();
+      allow create, update: if isOwner()
+        && data().keys().hasOnly(['name', 'mode', 'required', 'choices', 'defaultChoiceIds',
+             'soldOutChoiceIds', 'sort', 'active', 'isSample', 'updatedAt', 'updatedBy'])
+        && data().mode in ['single', 'multi']
+        && data().required is bool
+        && data().choices is list && data().choices.size() >= 1 && data().choices.size() <= 30
+        && data().defaultChoiceIds is list
+        && data().soldOutChoiceIds is list
+        && validListEntry();
+      allow update: if isStaff()
+        && changedOnly(['soldOutChoiceIds', 'updatedAt', 'updatedBy'])
+        && data().soldOutChoiceIds is list && data().soldOutChoiceIds.size() <= 30
+        && stamped();
+    }
+
+    // ---------- 訂單（第 2 階段才開放寫入） ----------
+    // 停用桌位前要查有沒有未結帳訂單，所以先開放讀取。
+    match /orders/{id} {
+      allow read: if isStaff();
+    }
+  }
+}

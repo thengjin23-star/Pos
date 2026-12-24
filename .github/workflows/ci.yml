@@ -1,0 +1,70 @@
+name: 測試與部署到測試專案
+
+on:
+  push:
+    branches: [main, 'claude/upbeat-albattani-mq8pyj']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-project
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: 自動測試
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:rules
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+
+  deploy-test:
+    name: 部署到測試專案
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SERVICE_ACCOUNT: ${{ secrets.FIREBASE_TEST_SERVICE_ACCOUNT }}
+    steps:
+      - name: 檢查是否已設定金鑰
+        id: check
+        run: |
+          if [ -n "$SERVICE_ACCOUNT" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::還沒有設定 FIREBASE_TEST_SERVICE_ACCOUNT，先略過部署。設定方式見 docs/FIREBASE-SETUP.md"
+          fi
+      - if: steps.check.outputs.ready == 'true'
+        uses: actions/checkout@v4
+      - if: steps.check.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - if: steps.check.outputs.ready == 'true'
+        run: npm ci
+      - name: 部署
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          umask 077
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/key.json"
+          trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+          printf '%s' "$SERVICE_ACCOUNT" > "$GOOGLE_APPLICATION_CREDENTIALS"
+          unset SERVICE_ACCOUNT
+          npm run deploy:test
